@@ -32,6 +32,8 @@ localStorage.setItem(
 JSON.stringify(data)
 );
 
+if(typeof planifierSync === "function") planifierSync();
+
 }
 
 function changeTab(tab,button){
@@ -972,3 +974,152 @@ function getArticleCentral(code){
     return resultat;
 
 }
+
+// --- Synchronisation automatique Supabase (même principe que ma-liste-courses) ---
+const SYNC_URL = "https://ruliocancqpgrxmwxmzx.supabase.co";
+const SYNC_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ1bGlvY2FuY3FwZ3J4bXd4bXp4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTMxMDA4NjQsImV4cCI6MjEwODY3Njg2NH0.Yx68tyvaU1fLXhtN4Wfp-B8pMOktp7w8tE6v7Pn22do";
+let syncCode = localStorage.getItem("caveSyncCode") || "";
+let syncRowId = "";
+let syncTimer = null;
+let syncDernierEnvoi = "";
+let syncEnCours = false;
+let syncIntervalle = null;
+
+function statutSync(texte){
+    const el = document.getElementById("syncStatus");
+    if(el) el.textContent = texte;
+    const btn = document.getElementById("syncBtn");
+    if(btn) btn.textContent = syncCode ? "🔄 Synchronisation activée" : "🔄 Synchronisation";
+}
+
+async function calculerSyncRowId(code){
+    try{
+        const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("cave:" + code));
+        const hex = [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2,"0")).join("");
+        return "cave_" + hex.slice(0,40);
+    }catch(e){
+        let h = 0;
+        for(const c of code) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+        return "cave_" + h.toString(16);
+    }
+}
+
+function entetesSync(extra){
+    return Object.assign({
+        "apikey": SYNC_KEY,
+        "Authorization": "Bearer " + SYNC_KEY,
+        "Content-Type": "application/json"
+    }, extra || {});
+}
+
+async function lireSyncDistant(){
+    const res = await fetch(
+        SYNC_URL + "/rest/v1/stockcentral_sync?id=eq." + encodeURIComponent(syncRowId) + "&select=payload,updated_at",
+        { headers: entetesSync() }
+    );
+    if(!res.ok) throw new Error("lecture " + res.status);
+    const rows = await res.json();
+    return rows.length ? rows[0] : null;
+}
+
+async function pousserSync(){
+    if(!syncCode || !syncRowId || syncEnCours) return;
+    const payload = JSON.stringify({ data: data, device: navigator.userAgent.slice(0,60) });
+    if(payload === syncDernierEnvoi) return;
+    syncEnCours = true;
+    try{
+        const res = await fetch(SYNC_URL + "/rest/v1/stockcentral_sync", {
+            method: "POST",
+            headers: entetesSync({ "Prefer": "resolution=merge-duplicates" }),
+            body: JSON.stringify({ id: syncRowId, payload: payload, updated_at: new Date().toISOString() })
+        });
+        if(!res.ok) throw new Error("envoi " + res.status);
+        syncDernierEnvoi = payload;
+        statutSync("✅ Synchronisé");
+    }catch(e){
+        statutSync("⚠️ Hors ligne, nouvel essai auto");
+    }finally{
+        syncEnCours = false;
+    }
+}
+
+function planifierSync(){
+    if(!syncCode) return;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(pousserSync, 700);
+}
+
+async function tirerSync(){
+    if(!syncCode || !syncRowId || syncEnCours) return;
+    // Ne pas écraser une quantité en cours de saisie
+    if(document.activeElement && document.activeElement.classList &&
+       document.activeElement.classList.contains("qtyInput")) return;
+    try{
+        const distant = await lireSyncDistant();
+        if(!distant || !distant.payload) return;
+        if(distant.payload === syncDernierEnvoi) return;
+        const recu = JSON.parse(distant.payload);
+        if(!recu.data) return;
+        if(JSON.stringify(recu.data) === JSON.stringify(data)) {
+            syncDernierEnvoi = distant.payload;
+            return;
+        }
+        data = recu.data;
+        localStorage.setItem("caveData", JSON.stringify(data));
+        syncDernierEnvoi = distant.payload;
+        render();
+        statutSync("✅ Synchronisé");
+    }catch(e){
+        statutSync("⚠️ Hors ligne, nouvel essai auto");
+    }
+}
+
+async function configurerSync(){
+    if(syncCode){
+        if(confirm("Synchronisation activée sur cet appareil. La désactiver ici ? (les données restent)")){
+            syncCode = "";
+            syncRowId = "";
+            localStorage.removeItem("caveSyncCode");
+            statutSync("Synchronisation désactivée");
+        }
+        return;
+    }
+    const code = prompt("Choisis un code de synchronisation (6 caractères minimum), le même sur chaque appareil. Active d'abord l'appareil qui contient les bonnes données.");
+    if(!code) return;
+    if(code.trim().length < 6){ alert("Code trop court : 6 caractères minimum."); return; }
+    syncCode = code.trim();
+    syncRowId = await calculerSyncRowId(syncCode);
+    try{
+        const distant = await lireSyncDistant();
+        if(distant && distant.payload){
+            if(!confirm("Des données synchronisées existent déjà avec ce code. Remplacer les données de cet appareil par celles synchronisées ?")){
+                syncCode = ""; syncRowId = "";
+                return;
+            }
+            const recu = JSON.parse(distant.payload);
+            if(recu.data){
+                data = recu.data;
+                localStorage.setItem("caveData", JSON.stringify(data));
+                syncDernierEnvoi = distant.payload;
+                render();
+            }
+        }
+        localStorage.setItem("caveSyncCode", syncCode);
+        statutSync("✅ Synchronisé");
+        if(!syncIntervalle) syncIntervalle = setInterval(tirerSync, 4000);
+        if(!distant) pousserSync();
+    }catch(e){
+        alert("Impossible de joindre Supabase, vérifie la connexion puis réessaie.");
+        syncCode = ""; syncRowId = "";
+    }
+}
+
+(async function initSync(){
+    if(!syncCode){ statutSync(""); return; }
+    syncRowId = await calculerSyncRowId(syncCode);
+    statutSync("🔄 Synchronisation…");
+    tirerSync();
+    syncIntervalle = setInterval(tirerSync, 4000);
+    document.addEventListener("visibilitychange", () => { if(!document.hidden) tirerSync(); });
+    window.addEventListener("online", tirerSync);
+})();
